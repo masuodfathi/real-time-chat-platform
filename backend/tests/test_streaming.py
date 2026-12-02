@@ -187,3 +187,82 @@ def test_empty_assistant_response_is_not_saved(monkeypatch):
     ]
     assert events[-1]["message"] == "Unable to complete the response. Please try again."
     assert save_calls == []
+
+
+def test_chat_stream_saves_completed_turn(client, monkeypatch):
+
+    # Arrange: Create a real conversation in PostgreSQL.
+    conversation_id = create_conversation()
+
+    def fake_stream_model_response(*, messages, api_key, model):
+        # Simulate a successful streaming response from Groq.
+        yield "Python"
+        yield " is a"
+        yield " programming language."
+
+    monkeypatch.setattr(
+        "app.services.chat_service.stream_model_response",
+        fake_stream_model_response,
+    )
+
+    try:
+        # Act: Send a real request to the Flask API.
+        response = client.post(
+            "/api/chat",
+            json={
+                "conversationId": conversation_id,
+                "message": "What is Python?",
+            },
+            buffered=True,
+        )
+
+        # Assert: Verify the HTTP response.
+        assert response.status_code == 200
+        assert response.mimetype == "text/event-stream"
+
+        events = parse_sse_events(response)
+
+        # Verify the exact order of SSE events.
+        assert [event["type"] for event in events] == [
+            "conversation.started",
+            "message.delta",
+            "message.delta",
+            "message.delta",
+            "message.done",
+        ]
+
+        # Verify the streamed response text.
+        streamed_text = "".join(
+            event["text"]
+            for event in events
+            if event["type"] == "message.delta"
+        )
+
+        assert streamed_text == "Python is a programming language."
+
+        # Verify that both messages were saved in PostgreSQL.
+        history = load_conversation_history(conversation_id)
+
+        assert history == [
+            {
+                "role": "user",
+                "content": "What is Python?",
+            },
+            {
+                "role": "assistant",
+                "content": "Python is a programming language.",
+            },
+        ]
+
+    finally:
+        # Clean up only the data created by this test.
+        with connect_db() as conn:
+            conn.execute(
+                "DELETE FROM messages WHERE conversation_id = %s",
+                (conversation_id,),
+            )
+
+            conn.execute(
+                "DELETE FROM conversations WHERE id = %s",
+                (conversation_id,),
+            )
