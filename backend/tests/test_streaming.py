@@ -266,3 +266,99 @@ def test_chat_stream_saves_completed_turn(client, monkeypatch):
                 "DELETE FROM conversations WHERE id = %s",
                 (conversation_id,),
             )
+
+
+def test_chat_stream_uses_previous_conversation_history(client, monkeypatch):
+
+    # Arrange: Create a real conversation in PostgreSQL.
+    conversation_id = create_conversation()
+
+    model_calls = []
+
+    def fake_stream_model_response(*, messages, api_key, model):
+        # Record the messages received by the model.
+        model_calls.append(messages)
+
+        # Return a predefined response for each request.
+        if len(model_calls) == 1:
+            yield "I will remember that."
+        else:
+            yield "Your favorite language is C#."
+
+    monkeypatch.setattr(
+        "app.services.chat_service.stream_model_response",
+        fake_stream_model_response,
+    )
+
+    try:
+        # Act: Send the first message.
+        first_response = client.post(
+            "/api/chat",
+            json={
+                "conversationId": conversation_id,
+                "message": "My favorite language is C#.",
+            },
+            buffered=True,
+        )
+
+        assert first_response.status_code == 200
+
+        first_events = parse_sse_events(first_response)
+
+        assert first_events[-1]["type"] == "message.done"
+
+        # Act: Send a follow-up message in the same conversation.
+        second_response = client.post(
+            "/api/chat",
+            json={
+                "conversationId": conversation_id,
+                "message": "What is my favorite language?",
+            },
+            buffered=True,
+        )
+
+        assert second_response.status_code == 200
+
+        second_events = parse_sse_events(second_response)
+
+        assert second_events[-1]["type"] == "message.done"
+
+        # Assert: Verify that the model was called twice.
+        assert len(model_calls) == 2
+
+        # Verify the context of the first request.
+        assert model_calls[0] == [
+            {
+                "role": "user",
+                "content": "My favorite language is C#.",
+            },
+        ]
+
+        # Verify that the second request includes the previous turn.
+        assert model_calls[1] == [
+            {
+                "role": "user",
+                "content": "My favorite language is C#.",
+            },
+            {
+                "role": "assistant",
+                "content": "I will remember that.",
+            },
+            {
+                "role": "user",
+                "content": "What is my favorite language?",
+            },
+        ]
+
+    finally:
+        # Clean up only the data created by this test.
+        with connect_db() as conn:
+            conn.execute(
+                "DELETE FROM messages WHERE conversation_id = %s",
+                (conversation_id,),
+            )
+
+            conn.execute(
+                "DELETE FROM conversations WHERE id = %s",
+                (conversation_id,),
+            )
