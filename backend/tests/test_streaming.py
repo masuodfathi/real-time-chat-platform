@@ -362,3 +362,102 @@ def test_chat_stream_uses_previous_conversation_history(client, monkeypatch):
                 "DELETE FROM conversations WHERE id = %s",
                 (conversation_id,),
             )
+
+
+def test_chat_rejects_concurrent_requests_for_same_conversation(
+    client, monkeypatch
+):
+    # Create a real conversation in PostgreSQL.
+    conversation_id = create_conversation()
+
+    first_response = None
+
+    def fake_stream_model_response(*, messages, api_key, model):
+        # Simulate a successful model response.
+        yield "Test response."
+
+    monkeypatch.setattr(
+        "app.services.chat_service.stream_model_response",
+        fake_stream_model_response,
+    )
+
+    try:
+        # Start the first request without consuming the entire stream.
+        first_response = client.post(
+            "/api/chat",
+            json={
+                "conversationId": conversation_id,
+                "message": "First message",
+            },
+            buffered=False,
+        )
+
+        assert first_response.status_code == 200
+
+        # Send another request while the conversation is reserved.
+        second_response = client.post(
+            "/api/chat",
+            json={
+                "conversationId": conversation_id,
+                "message": "Second message",
+            },
+            buffered=True,
+        )
+
+        # Verify that the concurrent request is rejected.
+        assert second_response.status_code == 409
+
+        assert second_response.get_json() == {
+            "error": "This conversation is already generating."
+        }
+
+        # Complete the first request.
+        first_events = parse_sse_events(first_response)
+
+        assert first_events[-1]["type"] == "message.done"
+
+        # Close the response and release the conversation.
+        first_response.close()
+
+        # Verify that a new request is accepted after release.
+        third_response = client.post(
+            "/api/chat",
+            json={
+                "conversationId": conversation_id,
+                "message": "Third message",
+            },
+            buffered=True,
+        )
+
+        assert third_response.status_code == 200
+
+        third_events = parse_sse_events(third_response)
+
+        assert third_events[-1]["type"] == "message.done"
+
+        # Verify that the rejected request was not persisted.
+        history = load_conversation_history(conversation_id)
+
+        assert history == [
+            {"role": "user", "content": "First message"},
+            {"role": "assistant", "content": "Test response."},
+            {"role": "user", "content": "Third message"},
+            {"role": "assistant", "content": "Test response."},
+        ]
+
+    finally:
+        # Ensure that the streaming response is closed even if a test fails.
+        if first_response is not None:
+            first_response.close()
+
+        # Remove only the data created by this test.
+        with connect_db() as conn:
+            conn.execute(
+                "DELETE FROM messages WHERE conversation_id = %s",
+                (conversation_id,),
+            )
+
+            conn.execute(
+                "DELETE FROM conversations WHERE id = %s",
+                (conversation_id,),
+            )
