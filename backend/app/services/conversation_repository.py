@@ -1,9 +1,46 @@
-from app.db import connect_db
 from uuid import uuid4
+
+from app.db import connect_db
+
+
+def list_saved_conversations():
+    # Read saved conversations and their messages in one query.
+    with connect_db() as conn:
+        rows = conn.execute(
+            """
+            SELECT c.id, m.id, m.role, m.content
+            FROM conversations c
+            JOIN messages m ON m.conversation_id = c.id
+            ORDER BY c.created_at DESC, c.id, m.id ASC
+            """
+        ).fetchall()
+
+    conversations = {}
+
+    for conversation_id, message_id, role, content in rows:
+        key = str(conversation_id)
+
+        if key not in conversations:
+            conversations[key] = {
+                "id": key,
+                "serverId": key,
+                "title": content,
+                "messages": [],
+            }
+
+        conversations[key]["messages"].append({
+            "id": str(message_id),
+            "role": role,
+            "content": content,
+            "components": [],
+            "status": "complete",
+        })
+
+    return list(conversations.values())
 
 
 def conversation_exists(conversation_id):
-    # Check whether this conversation has a row in PostgreSQL.
+    # Check whether the conversation exists in PostgreSQL.
     with connect_db() as conn:
         row = conn.execute(
             """
@@ -16,11 +53,11 @@ def conversation_exists(conversation_id):
 
     return row is not None
 
+
 def create_conversation():
-    # Generate a UUID for the new conversation.
     conversation_id = uuid4()
 
-    # Insert the conversation and commit when the block exits successfully.
+    # Commit the new conversation when the block exits successfully.
     with connect_db() as conn:
         conn.execute(
             "INSERT INTO conversations (id) VALUES (%s)",
