@@ -1,44 +1,28 @@
-import type { ServerUIComponent } from "../types/chat";
+import type { RestaurantCard } from "../types/chat";
+import Icon from "./Icon";
 
-import InfoCard from "./server-ui/InfoCard";
-
-
-interface DynamicRendererProps {
-  component: ServerUIComponent;
-}
-
-
-function DynamicRenderer({
+export default function DynamicRenderer({
   component,
-}: DynamicRendererProps) {
-  switch (component.type) {
-    case "info_card":
-      return (
-        <InfoCard
-          title={component.props.title}
-          description={component.props.description}
-          rating={component.props.rating}
-        />
-      );
-
-    case "quick_replies":
-      return (
-        <div>
-          {component.props.options.map((option) => (
-            <button
-              key={option}
-              type="button"
-            >
-              {option}
-            </button>
-          ))}
-        </div>
-      );
-
-    default:
-      return null;
-  }
+}: {
+  component: RestaurantCard;
+}) {
+  if (component.component !== "restaurant_card") return null;
+  return (
+    <aside className="restaurant-card" aria-label="Restaurant recommendation">
+      <div className="restaurant-art" aria-hidden="true">
+        <span>🍝</span>
+        <span className="restaurant-tag">A taste of Italy</span>
+      </div>
+      <div className="restaurant-details">
+        <span className="eyebrow">
+          {component.props.cuisine} CUISINE · SAMPLE CARD
+        </span>
+        <h3>{component.props.name}</h3>
+        <p>{component.props.description}</p>
+        <span className="card-note">
+          <Icon name="leaf" size={14} /> Served right in the conversation
+        </span>
+      </div>
+    </aside>
+  );
 }
-
-
-export default DynamicRenderer;

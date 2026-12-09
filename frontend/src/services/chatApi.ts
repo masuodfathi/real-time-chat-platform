@@ -1,73 +1,129 @@
-import type { 
-  ChatRequestResponse,
-  ChatStreamEvent, 
-  } from "../types/chat";
-const API_BASE_URL = "http://localhost:5000/api";
+import type { ChatStreamEvent } from "../types/chat";
 
-export async function checkApiHealth() {
-  const response = await fetch(`${API_BASE_URL}/health`);
-  if (!response.ok) {
-    throw new Error("API is  a unavailable");
+// Vite proxies /api to Flask during development and local preview.
+const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL || "/api").replace(
+  /\/$/,
+  "",
+);
+
+export class ChatApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ChatApiError";
+    this.status = status;
   }
-  return response.json();
 }
 
-export async function createChatRequest(message: string):Promise<ChatRequestResponse> {
-  const response = await fetch(`${API_BASE_URL}/chat`, {
-    method: "POST",
+// Fetch saved conversations from the backend.
+export async function loadConversations(
+  signal: AbortSignal,
+): Promise<import("../types/chat").Conversation[]> {
+  const response = await fetch(
+    `${API_BASE_URL}/conversations`,
+    { signal },
+  );
 
-    headers: {
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      message,
-    }),
-  });
+  if (!response.ok) {
+    throw new Error("Unable to load chat history.");
+  }
 
   const data = await response.json();
 
-  if (!response.ok) {
-    throw new Error(data.error || "Unable to send message");
+  if (!Array.isArray(data.conversations)) {
+    throw new Error("Invalid chat history received.");
   }
 
-  return data;
+  return data.conversations;
 }
 
-export function openChatStream(
-  request_id: string,
+function parseEvent(block: string): ChatStreamEvent | null {
+  // A network chunk can contain part of an event, several events, or a heartbeat.
+  const data = block
+    .split("\n")
+    .filter((line) => line.startsWith("data:"))
+    .map((line) => line.slice(5).trimStart())
+    .join("\n");
+  if (!data) return null;
+  const event = JSON.parse(data) as ChatStreamEvent;
+  if (typeof event.type !== "string")
+    throw new Error("Invalid response from the server.");
+  if (event.type === "message.delta" && typeof event.text !== "string") {
+    throw new Error("Invalid message from the server.");
+  }
+  if (
+    event.type === "conversation.started" &&
+    typeof event.conversationId !== "string"
+  ) {
+    throw new Error("Invalid conversation from the server.");
+  }
+  return event;
+}
+
+export async function streamChat(
+  message: string,
+  conversationId: string | undefined,
   onEvent: (event: ChatStreamEvent) => void,
-  onError: (message: string) => void
-) {
-  const eventSource = new EventSource(
-    `${API_BASE_URL}/chat/stream/${request_id}`
-  );
+  signal: AbortSignal,
+): Promise<void> {
+  const response = await fetch(`${API_BASE_URL}/chat`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "text/event-stream",
+    },
+    body: JSON.stringify({
+      message,
+      ...(conversationId ? { conversationId } : {}),
+    }),
+    signal,
+  });
 
-  eventSource.onmessage = (event) => {
-    try {
-      const parsedEvent = JSON.parse(
-        event.data
-      ) as ChatStreamEvent;
+  if (!response.ok) {
+    const data = await response.json().catch(() => null);
+    throw new ChatApiError(
+      data?.error || `Unable to send message (${response.status}).`,
+      response.status,
+    );
+  }
+  if (
+    !response.headers.get("content-type")?.includes("text/event-stream") ||
+    !response.body
+  ) {
+    throw new Error(
+      "The server did not return a chat stream. Check that Flask is running.",
+    );
+  }
 
-      onEvent(parsedEvent);
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
 
-      if (
-        parsedEvent.type === "message.done" ||
-        parsedEvent.type === "error"
-      ) {
-        eventSource.close();
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      buffer += decoder.decode(value, { stream: !done });
+      // Normalize after buffering, including CRLF split across two reads.
+      buffer = buffer.replace(/\r\n/g, "\n");
+      let boundary: number;
+      while ((boundary = buffer.indexOf("\n\n")) !== -1) {
+        const block = buffer.slice(0, boundary);
+        buffer = buffer.slice(boundary + 2);
+        const event = parseEvent(block);
+        if (!event) continue;
+        if (event.type === "error")
+          throw new Error(event.message || "Unable to complete the response.");
+        onEvent(event);
+        if (event.type === "message.done") return;
       }
-    } catch {
-      onError("Unable to parse stream response.");
-
-      eventSource.close();
+      if (done)
+        throw new Error(
+          "The connection ended before the response finished. Please try again.",
+        );
     }
-  };
-
-  eventSource.onerror = () => {
-    onError("Streaming connection failed.");
-
-    eventSource.close();
-  };
-
-  return eventSource;
+  } finally {
+    // Release the reader on completion, cancellation, malformed data, or error.
+    await reader.cancel().catch(() => undefined);
+    reader.releaseLock();
+  }
 }
