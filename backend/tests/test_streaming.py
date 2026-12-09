@@ -7,7 +7,7 @@ from app.services.message_repository import load_conversation_history, save_turn
 
 def parse_sse_events(response):
     body = response.get_data(as_text=True)
-
+    
     events = []
 
     for block in body.split("\n\n"):
@@ -461,3 +461,100 @@ def test_chat_rejects_concurrent_requests_for_same_conversation(
                 "DELETE FROM conversations WHERE id = %s",
                 (conversation_id,),
             )
+
+
+
+def test_chat_allows_concurrent_requests_for_different_conversations(
+    client, monkeypatch
+):
+    # Create two independent conversations.
+    conversation_a = create_conversation()
+    conversation_b = create_conversation()
+
+    first_response = None
+    second_response = None
+
+    def fake_stream_model_response(*, messages, api_key, model):
+        # Generate a response based on the current user message.
+        user_message = messages[-1]["content"]
+
+        yield f"Answer to: {user_message}"
+
+    monkeypatch.setattr(
+        "app.services.chat_service.stream_model_response",
+        fake_stream_model_response,
+    )
+
+    try:
+        # Start streaming for conversation A.
+        first_response = client.post(
+            "/api/chat",
+            json={
+                "conversationId": conversation_a,
+                "message": "Message A",
+            },
+            buffered=False,
+        )
+
+        assert first_response.status_code == 200
+
+        # Start conversation B while conversation A is still active.
+        second_response = client.post(
+            "/api/chat",
+            json={
+                "conversationId": conversation_b,
+                "message": "Message B",
+            },
+            buffered=False,
+        )
+
+        assert second_response.status_code == 200
+
+        # Complete the first streaming response.
+        first_events = parse_sse_events(first_response)
+
+        assert first_events[-1]["type"] == "message.done"
+
+        first_response.close()
+
+        # Complete the second streaming response.
+        second_events = parse_sse_events(second_response)
+
+        assert second_events[-1]["type"] == "message.done"
+
+        second_response.close()
+
+        # Verify that each conversation has its own messages.
+        history_a = load_conversation_history(conversation_a)
+        history_b = load_conversation_history(conversation_b)
+
+        assert history_a == [
+            {"role": "user", "content": "Message A"},
+            {"role": "assistant", "content": "Answer to: Message A"},
+        ]
+
+        assert history_b == [
+            {"role": "user", "content": "Message B"},
+            {"role": "assistant", "content": "Answer to: Message B"},
+        ]
+
+    finally:
+        # Close any remaining streaming responses.
+        if first_response is not None:
+            first_response.close()
+
+        if second_response is not None:
+            second_response.close()
+
+        # Remove only the conversations created by this test.
+        with connect_db() as conn:
+            for conversation_id in (conversation_a, conversation_b):
+                conn.execute(
+                    "DELETE FROM messages WHERE conversation_id = %s",
+                    (conversation_id,),
+                )
+
+                conn.execute(
+                    "DELETE FROM conversations WHERE id = %s",
+                    (conversation_id,),
+                )
