@@ -1,0 +1,29 @@
+# Local Python virtual environments
+venv/
+.venv/
+
+# Python bytecode and cache files
+__pycache__/
+*.pyc
+*.pyo
+
+# Testing and coverage artifacts
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Sensitive environment variables
+.env
+.env.*
+!.env.example
+
+# Git metadata
+.git/
+.gitignore
+
+# IDE and editor settings
+.vscode/
+.idea/
+
+# Log files
+*.log
